@@ -1,0 +1,234 @@
+# ============================================================
+# CyberPatriot PRACTICE - Windows Server 2022 DC (afa.internal)
+# HOW TO RUN: open "Windows PowerShell ISE" as Administrator,
+# paste this whole script, press F5. Then RESTART the VM.
+# Safe to run more than once.
+# Keeps: AD DS, DNS, Chrome, Notepad++, 7-Zip, WinMerge, Wireshark
+# ============================================================
+$ErrorActionPreference = 'Continue'
+function Step($name, [scriptblock]$code) {
+  Write-Host "`n== $name" -ForegroundColor Cyan
+  try { & $code } catch { Write-Host "   FAILED: $($_.Exception.Message)" -ForegroundColor Red }
+}
+function RegSet($path, $name, $value, $type = 'DWord') {
+  if (-not (Test-Path $path)) { New-Item $path -Force | Out-Null }
+  Set-ItemProperty -Path $path -Name $name -Value $value -Type $type -Force
+}
+
+# ---------------- DEFENDER ----------------
+Step 'Defender: remove "turn off" policies (local + every GPO)' {
+  Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue
+  Import-Module GroupPolicy -ErrorAction SilentlyContinue
+  $vals = @(
+    @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender','DisableAntiSpyware'),
+    @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender','DisableAntiVirus'),
+    @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection','DisableRealtimeMonitoring'),
+    @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection','DisableBehaviorMonitoring'),
+    @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection','DisableOnAccessProtection'),
+    @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection','DisableIOAVProtection'))
+  foreach ($gpo in (Get-GPO -All).DisplayName) {
+    foreach ($v in $vals) {
+      Remove-GPRegistryValue -Name $gpo -Key $v[0] -ValueName $v[1] -ErrorAction SilentlyContinue | Out-Null
+    }
+  }
+  gpupdate /force | Out-Null
+  Start-Service WinDefend -ErrorAction SilentlyContinue
+  Get-Service WinDefend | Format-Table -AutoSize
+}
+
+Step 'Defender: protections on, exclusions cleared' {
+  Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false `
+    -DisableIOAVProtection $false -DisableScriptScanning $false -PUAProtection Enabled
+  $p = Get-MpPreference
+  if ($p.ExclusionPath)      { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+  if ($p.ExclusionProcess)   { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
+  if ($p.ExclusionExtension) { Remove-MpPreference -ExclusionExtension $p.ExclusionExtension }
+  Update-MpSignature -ErrorAction SilentlyContinue
+}
+
+# ---------------- FIREWALL / ACTION CENTER ----------------
+Step 'Firewall on for all profiles' {
+  Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow
+  foreach ($prof in 'DomainProfile','PrivateProfile','PublicProfile','StandardProfile') {
+    $k = "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$prof"
+    if (Test-Path $k) { RegSet $k 'EnableFirewall' 1 }
+  }
+  Set-Service MpsSvc -StartupType Automatic -ErrorAction SilentlyContinue
+}
+
+Step 'Action Center / notifications not hidden (README)' {
+  foreach ($k in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer','HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer') {
+    Remove-ItemProperty $k -Name DisableNotificationCenter -ErrorAction SilentlyContinue
+  }
+  foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer') {
+    Remove-ItemProperty $k -Name HideSCAHealth -ErrorAction SilentlyContinue
+  }
+}
+
+# ---------------- SECURITY OPTIONS ----------------
+Step 'LSA / credential protections' {
+  $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+  RegSet $lsa 'LimitBlankPasswordUse' 1
+  RegSet $lsa 'RestrictAnonymous' 1
+  RegSet $lsa 'RestrictAnonymousSAM' 1
+  RegSet $lsa 'EveryoneIncludesAnonymous' 0
+  RegSet $lsa 'NoLMHash' 1
+  RegSet $lsa 'LmCompatibilityLevel' 5
+  RegSet $lsa 'DisableDomainCreds' 1
+  RegSet 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseLogonCredential' 0
+}
+
+Step 'UAC + logon screen' {
+  $s = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+  RegSet $s 'EnableLUA' 1
+  RegSet $s 'ConsentPromptBehaviorAdmin' 2
+  RegSet $s 'ConsentPromptBehaviorUser' 0
+  RegSet $s 'PromptOnSecureDesktop' 1
+  RegSet $s 'EnableInstallerDetection' 1
+  RegSet $s 'FilterAdministratorToken' 1
+  RegSet $s 'LocalAccountTokenFilterPolicy' 0
+  RegSet $s 'DisableCAD' 0
+  RegSet $s 'DontDisplayLastUserName' 1
+  RegSet $s 'ShutdownWithoutLogon' 0
+}
+
+Step 'AutoPlay off, SmartScreen on' {
+  $e = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
+  RegSet $e 'NoDriveTypeAutoRun' 255
+  RegSet $e 'NoAutorun' 1
+  RegSet 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 1
+}
+
+Step 'SMB: SMBv1 off, signing required, no null sessions' {
+  Set-SmbServerConfiguration -EnableSMB1Protocol $false -RequireSecuritySignature $true `
+    -EnableSecuritySignature $true -Force
+  $ls = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+  RegSet $ls 'RestrictNullSessAccess' 1
+  RegSet $ls 'NullSessionShares' ([string[]]@()) 'MultiString'
+  RegSet $ls 'NullSessionPipes'  ([string[]]@()) 'MultiString'
+  $lw = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'
+  RegSet $lw 'RequireSecuritySignature' 1
+  RegSet $lw 'EnableSecuritySignature' 1
+  RegSet $lw 'EnablePlainTextPassword' 0
+}
+
+Step 'Domain controller: Netlogon (Zerologon) + LDAP signing' {
+  $n = 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
+  RegSet $n 'FullSecureChannelProtection' 1
+  RegSet $n 'RequireSignOrSeal' 1
+  RegSet $n 'SealSecureChannel' 1
+  RegSet $n 'SignSecureChannel' 1
+  RegSet $n 'RequireStrongKey' 1
+  Remove-ItemProperty $n -Name 'VulnerableChannelAllowList' -ErrorAction SilentlyContinue
+  $d = 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters'
+  RegSet $d 'LDAPServerIntegrity' 2
+  RegSet $d 'LdapEnforceChannelBinding' 1
+}
+
+Step 'LLMNR off, Remote Assistance off, RDP requires NLA' {
+  RegSet 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast' 0
+  RegSet 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 0
+  $r = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+  RegSet $r 'UserAuthentication' 1
+  RegSet $r 'SecurityLayer' 2
+  RegSet $r 'MinEncryptionLevel' 3
+}
+
+# ---------------- DNS (README) ----------------
+Step 'DNS: no zone transfers, secure dynamic updates' {
+  Get-DnsServerZone | Where-Object { $_.ZoneType -eq 'Primary' -and -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' } | ForEach-Object {
+    try { Set-DnsServerPrimaryZone -Name $_.ZoneName -SecureSecondaries NoTransfer -ErrorAction Stop; Write-Host "   $($_.ZoneName): transfers off" } catch { Write-Host "   $($_.ZoneName): $($_.Exception.Message)" }
+    if ($_.IsDsIntegrated) { try { Set-DnsServerPrimaryZone -Name $_.ZoneName -DynamicUpdate Secure -ErrorAction Stop } catch {} }
+  }
+  Set-DnsServerCache -LockingPercent 100 -ErrorAction SilentlyContinue
+}
+
+# ---------------- SERVICES ----------------
+Step 'Critical services running (README: AD DS + DNS)' {
+  foreach ($s in 'NTDS','DNS','Netlogon','Kdc','W32Time','DFSR','EventLog','MpsSvc','wuauserv') {
+    Set-Service $s -StartupType Automatic -ErrorAction SilentlyContinue
+    Start-Service $s -ErrorAction SilentlyContinue
+  }
+}
+
+Step 'Disable risky services not needed on this DC' {
+  $bad = 'RemoteRegistry','Spooler','SNMP','SNMPTRAP','TlntSvr','ftpsvc','W3SVC','SSDPSRV','upnphost',
+         'sshd','tvnserver','winvnc','uvnc_service','vncserver','RemoteAccess','SharedAccess','simptcp',
+         'XblAuthManager','XblGameSave','XboxNetApiSvc','XboxGipSvc'
+  foreach ($s in $bad) {
+    if (Get-Service $s -ErrorAction SilentlyContinue) {
+      Stop-Service $s -Force -ErrorAction SilentlyContinue
+      Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
+      Write-Host "   disabled $s"
+    }
+  }
+}
+
+Step 'Windows Update: automatic' {
+  $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+  RegSet $au 'NoAutoUpdate' 0
+  RegSet $au 'AUOptions' 4
+}
+
+Step 'Remove insecure Windows features (SMB1, PowerShell v2, Telnet/TFTP)' {
+  foreach ($f in 'FS-SMB1','PowerShell-V2','Telnet-Client','TFTP-Client') {
+    $x = Get-WindowsFeature $f -ErrorAction SilentlyContinue
+    if ($x -and $x.Installed) { Uninstall-WindowsFeature $f | Out-Null; Write-Host "   removed $f" }
+  }
+}
+
+# ---------------- ACCOUNTS ----------------
+Step 'AD accounts: passwords required, no reversible encryption' {
+  Get-ADUser -Filter * | ForEach-Object {
+    Set-ADUser $_ -PasswordNotRequired $false -AllowReversiblePasswordEncryption $false -ErrorAction SilentlyContinue
+  }
+  Get-ADUser -Filter 'PasswordNeverExpires -eq $true' | Where-Object { $_.SamAccountName -ne 'krbtgt' } |
+    Set-ADUser -PasswordNeverExpires $false
+  Get-ADUser -Filter 'DoesNotRequirePreAuth -eq $true' | Set-ADAccountControl -DoesNotRequirePreAuth $false
+  Disable-ADAccount Guest -ErrorAction SilentlyContinue
+}
+
+# ---------------- SHARES / FILES ----------------
+Step 'Remove non-default file shares' {
+  $keep = 'ADMIN$','C$','IPC$','NETLOGON','SYSVOL','print$'
+  Get-SmbShare | Where-Object { $keep -notcontains $_.Name -and $_.Name -notmatch '^[A-Z]\$$' } | ForEach-Object {
+    Write-Host "   removing share $($_.Name) -> $($_.Path)"
+    Remove-SmbShare -Name $_.Name -Force
+  }
+}
+
+Step 'Delete media files in user folders (README: no media)' {
+  $ext = '*.mp3','*.mp4','*.wav','*.avi','*.mkv','*.mov','*.flac','*.wma','*.wmv','*.ogg','*.m4a','*.aac','*.flv'
+  Get-ChildItem C:\Users -Recurse -Force -File -Include $ext -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '\\AppData\\' } | ForEach-Object {
+      Write-Host "   deleting $($_.FullName)"; Remove-Item $_.FullName -Force
+    }
+}
+
+# ---------------- REVIEW ONLY (nothing changed) ----------------
+Step 'REVIEW: possible hacking tools (send me this list)' {
+  $names = '*nmap*','*ncat*','nc.exe','nc64.exe','*netcat*','*mimikatz*','*kerbrute*','*rubeus*','*hashcat*',
+           '*john*','*hydra*','*cain*','*crackmapexec*','*responder*','*metasploit*','*sharphound*','*bloodhound*','*psexec*'
+  Get-ChildItem C:\Users, C:\ProgramData, 'C:\Program Files', 'C:\Program Files (x86)', C:\Tools, C:\Temp -Recurse -Force -File -Include $names -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch 'Wireshark' } | Select-Object -ExpandProperty FullName
+}
+
+Step 'REVIEW: non-Microsoft scheduled tasks' {
+  Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } |
+    Select-Object TaskPath, TaskName, State | Format-Table -AutoSize
+}
+
+Step 'REVIEW: startup programs (Run keys)' {
+  foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+                 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+    if (Test-Path $k) { Write-Host "   [$k]"; (Get-ItemProperty $k).PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { Write-Host "     $($_.Name) = $($_.Value)" } }
+  }
+}
+
+Step 'REVIEW: users with SPNs or delegation (Kerberoast / backdoor)' {
+  Get-ADUser -Filter * -Properties ServicePrincipalName, TrustedForDelegation |
+    Where-Object { ($_.ServicePrincipalName.Count -gt 0 -and $_.SamAccountName -ne 'krbtgt') -or $_.TrustedForDelegation } |
+    Select-Object SamAccountName, ServicePrincipalName, TrustedForDelegation | Format-Table -AutoSize
+}
+
+Write-Host "`nDONE. Restart the VM, then check the scoring report." -ForegroundColor Green
