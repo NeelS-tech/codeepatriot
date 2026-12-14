@@ -1,0 +1,185 @@
+# ============================================================
+# CyberPatriot PRACTICE - script #2 (DC backdoors + leftovers)
+# Save as C:\harden2.ps1, then in admin PowerShell:
+#   powershell -ExecutionPolicy Bypass -File C:\harden2.ps1
+# Restart the VM after. Send photos of the REVIEW sections.
+# ============================================================
+$ErrorActionPreference = 'Continue'
+function Step($name, [scriptblock]$code) {
+  Write-Host "`n== $name" -ForegroundColor Cyan
+  try { & $code } catch { Write-Host "   FAILED: $($_.Exception.Message)" -ForegroundColor Red }
+}
+function RegSet($path, $name, $value, $type = 'DWord') {
+  if (-not (Test-Path $path)) { New-Item $path -Force | Out-Null }
+  Set-ItemProperty -Path $path -Name $name -Value $value -Type $type -Force
+}
+Import-Module ActiveDirectory
+$dn = (Get-ADDomain).DistinguishedName
+$userNames = (Get-ADUser -Filter *).SamAccountName
+
+# ---------------- DNS (README item) ----------------
+Step 'DNS: force NO zone transfers on every zone + show result' {
+  Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' } | ForEach-Object {
+    dnscmd /ZoneResetSecondaries $_.ZoneName /NoXfr /NoNotify | Out-Null
+  }
+  Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated } |
+    Select-Object ZoneName, ZoneType, SecureSecondaries, Notify | Format-Table -AutoSize
+}
+
+Step 'DNS: remove plugin-DLL backdoor (ServerLevelPluginDll)' {
+  $p = 'HKLM:\SYSTEM\CurrentControlSet\Services\DNS\Parameters'
+  $v = (Get-ItemProperty $p -ErrorAction SilentlyContinue).ServerLevelPluginDll
+  if ($v) { Write-Host "   FOUND: $v  -> removing" -ForegroundColor Yellow
+            Remove-ItemProperty $p -Name ServerLevelPluginDll; Restart-Service DNS -Force }
+  else { Write-Host '   none' }
+}
+
+# ---------------- AD BACKDOORS ----------------
+Step 'AD: remove DCSync / full-control rights given to normal users (domain root)' {
+  $acl = Get-Acl "AD:\$dn"; $changed = $false
+  $repl = '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2','89e95b76-444d-4c62-991a-0facbeda640c'
+  foreach ($ace in @($acl.Access)) {
+    $name = $ace.IdentityReference.Value.Split('\')[-1]
+    $risky = ($repl -contains $ace.ObjectType.ToString()) -or ($ace.ActiveDirectoryRights -match 'GenericAll|WriteDacl|WriteOwner')
+    if ($risky -and $ace.AccessControlType -eq 'Allow' -and $userNames -contains $name -and $name -ne 'Administrator') {
+      $acl.RemoveAccessRule($ace) | Out-Null; $changed = $true
+      Write-Host "   REMOVED $($ace.ActiveDirectoryRights) for $name" -ForegroundColor Yellow
+    }
+  }
+  if ($changed) { Set-Acl "AD:\$dn" $acl } else { Write-Host '   none found' }
+}
+
+Step 'AD: remove user rights on AdminSDHolder' {
+  $path = "AD:\CN=AdminSDHolder,CN=System,$dn"
+  $acl = Get-Acl $path; $changed = $false
+  foreach ($ace in @($acl.Access)) {
+    $name = $ace.IdentityReference.Value.Split('\')[-1]
+    if ($ace.AccessControlType -eq 'Allow' -and $ace.ActiveDirectoryRights -match 'GenericAll|GenericWrite|WriteDacl|WriteOwner|WriteProperty' -and $userNames -contains $name) {
+      $acl.RemoveAccessRule($ace) | Out-Null; $changed = $true
+      Write-Host "   REMOVED $($ace.ActiveDirectoryRights) for $name" -ForegroundColor Yellow
+    }
+  }
+  if ($changed) { Set-Acl $path $acl } else { Write-Host '   none found' }
+}
+
+Step 'AD: anonymous LDAP off (dsHeuristics)' {
+  $ds = "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)"
+  $h = (Get-ADObject $ds -Properties dsHeuristics).dsHeuristics
+  Write-Host "   dsHeuristics = '$h'"
+  if ($h -and $h.Length -ge 7 -and $h[6] -eq '2') { Set-ADObject $ds -Clear dsHeuristics; Write-Host '   FIXED: anonymous LDAP disabled' -ForegroundColor Yellow }
+}
+
+Step 'AD: remove Everyone / Anonymous from Pre-Windows 2000 Compatible Access' {
+  foreach ($sid in 'S-1-1-0','S-1-5-7') {
+    $fsp = "CN=$sid,CN=ForeignSecurityPrincipals,$dn"
+    try { Set-ADGroup 'Pre-Windows 2000 Compatible Access' -Remove @{member=$fsp} -ErrorAction Stop; Write-Host "   removed $sid" -ForegroundColor Yellow } catch {}
+  }
+  Get-ADGroupMember 'Pre-Windows 2000 Compatible Access' | Select-Object -ExpandProperty Name
+}
+
+Step 'AD: users cannot add computers to domain (MachineAccountQuota = 0)' {
+  Set-ADDomain -Identity $dn -Replace @{'ms-DS-MachineAccountQuota' = 0}
+}
+
+Step 'AD: remove fine-grained password policies (can weaken passwords)' {
+  Get-ADFineGrainedPasswordPolicy -Filter * | ForEach-Object {
+    Write-Host "   removing PSO $($_.Name) (min length $($_.MinPasswordLength))" -ForegroundColor Yellow
+    Set-ADObject $_.DistinguishedName -ProtectedFromAccidentalDeletion $false
+    Remove-ADFineGrainedPasswordPolicy $_ -Confirm:$false
+  }
+}
+
+Step 'AD: re-apply domain password + lockout policy' {
+  Set-ADDefaultDomainPasswordPolicy $dn -MinPasswordLength 12 -PasswordHistoryCount 24 -MaxPasswordAge 90.00:00:00 `
+    -MinPasswordAge 1.00:00:00 -ComplexityEnabled $true -ReversibleEncryptionEnabled $false `
+    -LockoutThreshold 5 -LockoutDuration 00:30:00 -LockoutObservationWindow 00:30:00
+  Get-ADDefaultDomainPasswordPolicy | Format-List MinPasswordLength, PasswordHistoryCount, MaxPasswordAge, MinPasswordAge, ComplexityEnabled, LockoutThreshold
+}
+
+Step 'AD: no unconstrained delegation on users' {
+  Get-ADUser -Filter 'TrustedForDelegation -eq $true' | ForEach-Object {
+    Set-ADAccountControl $_ -TrustedForDelegation $false; Write-Host "   fixed $($_.SamAccountName)" -ForegroundColor Yellow }
+}
+
+# ---------------- WINDOWS BACKDOORS ----------------
+Step 'Accessibility backdoors (sticky keys etc.)' {
+  $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+  foreach ($exe in 'sethc.exe','utilman.exe','osk.exe','narrator.exe','magnify.exe','displayswitch.exe','atbroker.exe') {
+    $k = "$ifeo\$exe"
+    if ((Test-Path $k) -and (Get-ItemProperty $k).Debugger) {
+      Write-Host "   REMOVED debugger on $exe -> $((Get-ItemProperty $k).Debugger)" -ForegroundColor Yellow
+      Remove-ItemProperty $k -Name Debugger
+    }
+  }
+  $cmd = (Get-Item C:\Windows\System32\cmd.exe).Length
+  foreach ($exe in 'sethc.exe','utilman.exe','osk.exe') {
+    $f = "C:\Windows\System32\$exe"
+    if ((Test-Path $f) -and (Get-Item $f).Length -eq $cmd) { Write-Host "   WARNING: $exe looks like cmd.exe (replaced!)" -ForegroundColor Red }
+  }
+}
+
+Step 'Winlogon Userinit / Shell + AppInit_DLLs' {
+  $w = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+  $wl = Get-ItemProperty $w
+  if ($wl.Userinit -ne 'C:\Windows\system32\userinit.exe,') { Write-Host "   Userinit was: $($wl.Userinit)" -ForegroundColor Yellow; RegSet $w 'Userinit' 'C:\Windows\system32\userinit.exe,' 'String' }
+  if ($wl.Shell -ne 'explorer.exe') { Write-Host "   Shell was: $($wl.Shell)" -ForegroundColor Yellow; RegSet $w 'Shell' 'explorer.exe' 'String' }
+  foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows') {
+    if ((Test-Path $k) -and (Get-ItemProperty $k).AppInit_DLLs) {
+      Write-Host "   AppInit_DLLs was: $((Get-ItemProperty $k).AppInit_DLLs)" -ForegroundColor Yellow
+      RegSet $k 'AppInit_DLLs' '' 'String'; RegSet $k 'LoadAppInit_DLLs' 0
+    }
+  }
+}
+
+Step 'LSA protection on' {
+  RegSet 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'RunAsPPL' 1
+}
+
+Step 'Delete media files anywhere outside system folders' {
+  $ext = '*.mp3','*.mp4','*.wav','*.avi','*.mkv','*.mov','*.flac','*.wma','*.wmv','*.ogg','*.m4a','*.aac','*.flv','*.m4v'
+  Get-ChildItem C:\ -Recurse -Force -File -Include $ext -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '^C:\\(Windows|Program Files|Program Files \(x86\)|ProgramData\\Microsoft|CyberPatriot)\\' -and $_.FullName -notmatch '\\AppData\\' } |
+    ForEach-Object { Write-Host "   deleting $($_.FullName)" -ForegroundColor Yellow; Remove-Item $_.FullName -Force }
+}
+
+# ---------------- REVIEW ONLY ----------------
+Step 'REVIEW: Defender + firewall status' {
+  Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AMServiceEnabled, RealTimeProtectionEnabled, AntivirusEnabled
+  Get-NetFirewallProfile | Format-Table Name, Enabled -AutoSize
+}
+
+Step 'REVIEW: services running from odd folders' {
+  Get-CimInstance Win32_Service | Where-Object { $_.PathName -and $_.PathName -notmatch 'C:\\Windows\\|Program Files|ProgramData\\Microsoft' } |
+    Select-Object Name, State, PathName | Format-Table -AutoSize -Wrap
+}
+
+Step 'REVIEW: ALL scheduled tasks that run from odd folders' {
+  Get-ScheduledTask | ForEach-Object { $t = $_; $t.Actions | Where-Object { $_.Execute -and $_.Execute -notmatch 'system32|SysWOW64|Program Files|%windir%|%SystemRoot%' } |
+    ForEach-Object { "   $($t.TaskPath)$($t.TaskName) -> $($_.Execute) $($_.Arguments)" } }
+}
+
+Step 'REVIEW: startup folders' {
+  Get-ChildItem 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp', 'C:\Users\*\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ne 'desktop.ini' } | Select-Object -ExpandProperty FullName
+}
+
+Step 'REVIEW: WMI persistence' {
+  Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ne 'SCM Event Log Consumer' } | Select-Object Name, CommandLineTemplate, ScriptText | Format-List
+}
+
+Step 'REVIEW: user descriptions (passwords hidden here?) + sIDHistory' {
+  Get-ADUser -Filter * -Properties Description, SIDHistory | Where-Object { $_.Description -or $_.SIDHistory } |
+    Select-Object SamAccountName, Description, SIDHistory | Format-Table -AutoSize -Wrap
+}
+
+Step 'REVIEW: shares + LSA packages' {
+  Get-SmbShare | Format-Table Name, Path -AutoSize
+  $l = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+  Write-Host "   Authentication Packages: $($l.'Authentication Packages' -join ', ')"
+  Write-Host "   Security Packages: $($l.'Security Packages' -join ', ')"
+  Write-Host "   Notification Packages: $($l.'Notification Packages' -join ', ')"
+}
+
+gpupdate /force | Out-Null
+Write-Host "`nDONE. Restart the VM, check the score, and send me the REVIEW sections." -ForegroundColor Green
